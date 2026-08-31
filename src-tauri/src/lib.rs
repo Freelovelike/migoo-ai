@@ -1,9 +1,16 @@
+mod auto_login;
+mod cdp;
 mod chrome;
+mod secret;
 #[cfg(windows)]
 mod win_launch;
+#[cfg(windows)]
+mod win_signin;
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
+use std::sync::mpsc::Sender;
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -11,6 +18,7 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager, State};
 use tauri_plugin_opener::OpenerExt;
 
+use crate::auto_login::LoginJob;
 use crate::chrome::{
     detect_chrome_path, launch, open_in_explorer, profile_dir, remove_dir_retry, reset_session_files,
     resolve_chrome_path, running_info, seed_profile, stop, LaunchSpec,
@@ -31,6 +39,14 @@ struct Profile {
     last_launched_at: Option<u64>,
     #[serde(default)]
     note: String,
+    #[serde(default)]
+    email: String,
+    #[serde(default)]
+    password_enc: String,
+    #[serde(default)]
+    recovery_email: String,
+    #[serde(default = "default_true")]
+    auto_login: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -46,6 +62,11 @@ struct StoreData {
     window_height: u32,
     #[serde(default = "default_stagger")]
     stagger_ms: u64,
+    #[serde(default = "default_true")]
+    auto_login: bool,
+    /// continue = 以该 Google 账号登录 Chrome；skip = 不登录的情况下使用
+    #[serde(default = "default_chrome_signin")]
+    chrome_signin: String,
     #[serde(default)]
     profiles: Vec<Profile>,
 }
@@ -62,6 +83,12 @@ fn default_height() -> u32 {
 fn default_stagger() -> u64 {
     550
 }
+fn default_true() -> bool {
+    true
+}
+fn default_chrome_signin() -> String {
+    "skip".into()
+}
 
 impl Default for StoreData {
     fn default() -> Self {
@@ -71,6 +98,8 @@ impl Default for StoreData {
             window_width: default_width(),
             window_height: default_height(),
             stagger_ms: default_stagger(),
+            auto_login: true,
+            chrome_signin: default_chrome_signin(),
             profiles: Vec::new(),
         }
     }
@@ -85,6 +114,12 @@ struct ProfileView {
     created_at: u64,
     last_launched_at: Option<u64>,
     note: String,
+    email: String,
+    recovery_email: String,
+    has_password: bool,
+    auto_login: bool,
+    login_status: String,
+    login_message: String,
     running: bool,
     pid_count: usize,
 }
@@ -99,6 +134,8 @@ struct Snapshot {
     window_width: u32,
     window_height: u32,
     stagger_ms: u64,
+    auto_login: bool,
+    chrome_signin: String,
     profiles: Vec<ProfileView>,
     running_count: usize,
 }
@@ -111,16 +148,34 @@ struct SettingsPatch {
     window_width: Option<u32>,
     window_height: Option<u32>,
     stagger_ms: Option<u64>,
+    auto_login: Option<bool>,
+    chrome_signin: Option<String>,
 }
 
-struct AppState {
+pub(crate) struct AppState {
     data_file: PathBuf,
     profiles_root: PathBuf,
     inner: Mutex<StoreData>,
+    login_tx: Sender<LoginJob>,
+    login_status: Mutex<HashMap<String, (String, String)>>,
 }
 
 impl AppState {
-    fn load(app: &AppHandle) -> Result<Self, String> {
+    pub(crate) fn set_login_status(&self, id: &str, status: &str, message: &str) {
+        if let Ok(mut map) = self.login_status.lock() {
+            map.insert(id.to_string(), (status.to_string(), message.to_string()));
+        }
+    }
+
+    fn login_status_of(&self, id: &str) -> (String, String) {
+        self.login_status
+            .lock()
+            .ok()
+            .and_then(|m| m.get(id).cloned())
+            .unwrap_or_else(|| ("idle".into(), String::new()))
+    }
+
+    fn load(app: &AppHandle, login_tx: Sender<LoginJob>) -> Result<Self, String> {
         let dir = app
             .path()
             .app_data_dir()
@@ -139,6 +194,8 @@ impl AppState {
             data_file,
             profiles_root,
             inner: Mutex::new(data),
+            login_tx,
+            login_status: Mutex::new(HashMap::new()),
         })
     }
 
@@ -174,6 +231,48 @@ fn next_color(len: usize) -> String {
     PALETTE[len % PALETTE.len()].to_string()
 }
 
+fn profile_email(profile: &Profile) -> String {
+    let email = profile.email.trim();
+    if !email.is_empty() {
+        return email.to_string();
+    }
+    let note = profile.note.trim();
+    if note.contains('@') {
+        return note.to_string();
+    }
+    String::new()
+}
+
+fn credentials_for(profile: &Profile) -> Result<Option<(String, String, String)>, String> {
+    let email = profile_email(profile);
+    if email.is_empty() || profile.password_enc.is_empty() {
+        return Ok(None);
+    }
+    let password = secret::decrypt(&profile.password_enc)?;
+    if password.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some((
+        email,
+        password,
+        profile.recovery_email.clone(),
+    )))
+}
+
+fn encode_password(password: Option<String>) -> Result<Option<String>, String> {
+    match password {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(secret::encrypt(trimmed)?))
+            }
+        }
+        None => Ok(None),
+    }
+}
+
 fn next_window_name(profiles: &[Profile]) -> String {
     let mut max_n = 0u32;
     for p in profiles {
@@ -204,6 +303,7 @@ fn to_snapshot(state: &AppState) -> Result<Snapshot, String> {
         if info.running {
             running_count += 1;
         }
+        let (login_status, login_message) = state.login_status_of(&p.id);
         profiles.push(ProfileView {
             id: p.id.clone(),
             name: p.name.clone(),
@@ -211,6 +311,12 @@ fn to_snapshot(state: &AppState) -> Result<Snapshot, String> {
             created_at: p.created_at,
             last_launched_at: p.last_launched_at,
             note: p.note.clone(),
+            email: profile_email(p),
+            recovery_email: p.recovery_email.clone(),
+            has_password: !p.password_enc.is_empty(),
+            auto_login: p.auto_login,
+            login_status,
+            login_message,
             running: info.running,
             pid_count: info.pid_count,
         });
@@ -224,25 +330,37 @@ fn to_snapshot(state: &AppState) -> Result<Snapshot, String> {
         window_width: data.window_width,
         window_height: data.window_height,
         stagger_ms: data.stagger_ms,
+        auto_login: data.auto_login,
+        chrome_signin: data.chrome_signin,
         profiles,
         running_count,
     })
 }
 
-fn launch_one(state: &AppState, id: &str, index_hint: usize) -> Result<(), String> {
-    let (chrome_override, start_url, width, height, name) = {
+fn launch_one(app: &AppHandle, id: &str, index_hint: usize) -> Result<(), String> {
+    let state = app.state::<AppState>();
+    let (chrome_override, start_url, width, height, name, creds, should_login, chrome_signin) = {
         let data = state.lock()?;
         let profile = data
             .profiles
             .iter()
             .find(|p| p.id == id)
             .ok_or_else(|| "找不到这个窗口配置".to_string())?;
+        let should_login = data.auto_login && profile.auto_login;
+        let creds = if should_login {
+            credentials_for(profile)
+        } else {
+            Ok(None)
+        };
         (
             data.chrome_path.clone(),
             data.start_url.clone(),
             data.window_width,
             data.window_height,
             profile.name.clone(),
+            creds,
+            should_login,
+            data.chrome_signin.clone(),
         )
     };
 
@@ -272,6 +390,29 @@ fn launch_one(state: &AppState, id: &str, index_hint: usize) -> Result<(), Strin
         std::thread::sleep(std::time::Duration::from_millis(80));
     }
 
+    if !already_running && should_login {
+        match creds {
+            Ok(Some((email, password, recovery_email))) => {
+                let busy = state.login_status_of(id).0 == "loggingIn";
+                if !busy {
+                    state.set_login_status(id, "loggingIn", "正在自动登录 Google…");
+                    let _ = state.login_tx.send(LoginJob {
+                        profile_id: id.to_string(),
+                        user_data_dir: dir,
+                        email,
+                        password,
+                        recovery_email,
+                        chrome_signin_continue: chrome_signin != "skip",
+                    });
+                }
+            }
+            Ok(None) => {}
+            Err(err) => {
+                state.set_login_status(id, "failed", &err);
+            }
+        }
+    }
+
     let mut data = state.lock()?;
     if let Some(profile) = data.profiles.iter_mut().find(|p| p.id == id) {
         profile.last_launched_at = Some(now_ms());
@@ -291,6 +432,10 @@ fn create_profile(
     name: Option<String>,
     color: Option<String>,
     note: Option<String>,
+    email: Option<String>,
+    password: Option<String>,
+    recovery_email: Option<String>,
+    auto_login: Option<bool>,
 ) -> Result<Snapshot, String> {
     let mut data = state.lock()?;
     let id = uuid::Uuid::new_v4().to_string();
@@ -302,13 +447,22 @@ fn create_profile(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| next_color(data.profiles.len()));
+    let resolved_note = note.unwrap_or_default();
+    let mut resolved_email = email.unwrap_or_default().trim().to_string();
+    if resolved_email.is_empty() && resolved_note.contains('@') {
+        resolved_email = resolved_note.trim().to_string();
+    }
     data.profiles.push(Profile {
         id,
         name: resolved_name,
         color: resolved_color,
         created_at: now_ms(),
         last_launched_at: None,
-        note: note.unwrap_or_default(),
+        note: resolved_note,
+        email: resolved_email,
+        password_enc: encode_password(password)?.unwrap_or_default(),
+        recovery_email: recovery_email.unwrap_or_default().trim().to_string(),
+        auto_login: auto_login.unwrap_or(true),
     });
     state.save(&data)?;
     drop(data);
@@ -332,6 +486,10 @@ fn create_profiles(state: State<AppState>, count: u32) -> Result<Snapshot, Strin
             created_at: now_ms(),
             last_launched_at: None,
             note: String::new(),
+            email: String::new(),
+            password_enc: String::new(),
+            recovery_email: String::new(),
+            auto_login: true,
         });
     }
     state.save(&data)?;
@@ -346,7 +504,12 @@ fn update_profile(
     name: Option<String>,
     color: Option<String>,
     note: Option<String>,
+    email: Option<String>,
+    password: Option<String>,
+    recovery_email: Option<String>,
+    auto_login: Option<bool>,
 ) -> Result<Snapshot, String> {
+    let encoded = encode_password(password)?;
     let mut data = state.lock()?;
     let profile = data
         .profiles
@@ -368,6 +531,21 @@ fn update_profile(
     if let Some(n) = note {
         profile.note = n;
     }
+    if let Some(e) = email {
+        profile.email = e.trim().to_string();
+    }
+    if let Some(enc) = encoded {
+        profile.password_enc = enc;
+    }
+    if let Some(r) = recovery_email {
+        profile.recovery_email = r.trim().to_string();
+    }
+    if let Some(flag) = auto_login {
+        profile.auto_login = flag;
+    }
+    if profile.email.is_empty() && profile.note.contains('@') {
+        profile.email = profile.note.trim().to_string();
+    }
     state.save(&data)?;
     drop(data);
     to_snapshot(&state)
@@ -386,12 +564,12 @@ fn delete_profile(state: State<AppState>, id: String) -> Result<Snapshot, String
 }
 
 #[tauri::command]
-fn launch_profile(state: State<AppState>, id: String) -> Result<Snapshot, String> {
+fn launch_profile(app: AppHandle, state: State<AppState>, id: String) -> Result<Snapshot, String> {
     let index = {
         let data = state.lock()?;
         data.profiles.iter().position(|p| p.id == id).unwrap_or(0)
     };
-    launch_one(&state, &id, index)?;
+    launch_one(&app, &id, index)?;
     to_snapshot(&state)
 }
 
@@ -403,7 +581,7 @@ fn stop_profile(state: State<AppState>, id: String) -> Result<Snapshot, String> 
 }
 
 #[tauri::command]
-fn launch_all(state: State<AppState>) -> Result<Snapshot, String> {
+fn launch_all(app: AppHandle, state: State<AppState>) -> Result<Snapshot, String> {
     let (ids, stagger) = {
         let data = state.lock()?;
         (
@@ -414,11 +592,33 @@ fn launch_all(state: State<AppState>) -> Result<Snapshot, String> {
     if ids.is_empty() {
         return Err("还没有窗口，先新建一个".into());
     }
-    for (i, id) in ids.iter().enumerate() {
-        if i > 0 {
-            std::thread::sleep(std::time::Duration::from_millis(stagger.max(200)));
+    let total = ids.len();
+    let gap = stagger.min(120);
+    let mut joins = Vec::with_capacity(total);
+    for (i, id) in ids.into_iter().enumerate() {
+        let app2 = app.clone();
+        let delay = (i as u64) * gap;
+        let worker = std::thread::Builder::new()
+            .name(format!("launch-{i}"))
+            .spawn(move || {
+                if delay > 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(delay));
+                }
+                launch_one(&app2, &id, i)
+            })
+            .map_err(|e| format!("无法并行启动窗口：{e}"))?;
+        joins.push(worker);
+    }
+    let mut errors = Vec::new();
+    for worker in joins {
+        match worker.join() {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => errors.push(e),
+            Err(_) => errors.push("启动线程异常".into()),
         }
-        launch_one(&state, id, i)?;
+    }
+    if errors.len() == total {
+        return Err(errors.join("；"));
     }
     to_snapshot(&state)
 }
@@ -468,7 +668,18 @@ fn update_settings(state: State<AppState>, patch: SettingsPatch) -> Result<Snaps
         data.window_height = h.clamp(600, 2160);
     }
     if let Some(s) = patch.stagger_ms {
-        data.stagger_ms = s.clamp(150, 5000);
+        data.stagger_ms = s.clamp(0, 5000);
+    }
+    if let Some(flag) = patch.auto_login {
+        data.auto_login = flag;
+    }
+    if let Some(mode) = patch.chrome_signin {
+        let mode = mode.trim().to_lowercase();
+        data.chrome_signin = if mode == "continue" {
+            "continue".into()
+        } else {
+            "skip".into()
+        };
     }
     state.save(&data)?;
     drop(data);
@@ -501,10 +712,12 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .setup(|app| {
-            let state = AppState::load(app.handle()).map_err(|e| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let state = AppState::load(app.handle(), tx).map_err(|e| {
                 std::io::Error::new(std::io::ErrorKind::Other, e)
             })?;
             app.manage(state);
+            crate::auto_login::spawn_worker(app.handle().clone(), rx);
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![

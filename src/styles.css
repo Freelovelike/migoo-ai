@@ -124,6 +124,15 @@ h1 {
   color: var(--ink);
 }
 
+.pill.warn {
+  color: #e2c36a;
+  border-color: #6a5a2b;
+}
+
+#autologin-pill {
+  cursor: pointer;
+}
+
 .toolbar {
   display: flex;
   justify-content: space-between;
@@ -345,6 +354,48 @@ h1 {
   color: inherit;
 }
 
+.led.busy b {
+  background: #e2c36a;
+  box-shadow: 0 0 8px #e2c36a;
+}
+
+.led.warn b {
+  background: #d49a3a;
+}
+
+.led.bad b {
+  background: var(--danger);
+}
+
+label.check {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 8px;
+  color: var(--ink);
+  font-size: 13px;
+}
+
+label.check input[type="checkbox"] {
+  width: 16px;
+  height: 16px;
+  accent-color: var(--terracotta);
+}
+
+dialog label {
+  display: grid;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.login-msg {
+  margin: 8px 0 0;
+  font-size: 12px;
+  color: #e2c36a;
+  min-height: 0;
+}
+
 .card-actions {
   display: flex;
   flex-wrap: wrap;
@@ -423,7 +474,8 @@ h1 {
   color: var(--muted);
 }
 
-.form input {
+.form input,
+.form select {
   background: #16120e;
   border: 1px solid var(--line);
   color: var(--ink);

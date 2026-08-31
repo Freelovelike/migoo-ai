@@ -7,6 +7,12 @@ type ProfileView = {
   createdAt: number;
   lastLaunchedAt: number | null;
   note: string;
+  email: string;
+  recoveryEmail: string;
+  hasPassword: boolean;
+  autoLogin: boolean;
+  loginStatus: string;
+  loginMessage: string;
   running: boolean;
   pidCount: number;
 };
@@ -19,8 +25,16 @@ type Snapshot = {
   windowWidth: number;
   windowHeight: number;
   staggerMs: number;
+  autoLogin: boolean;
+  chromeSignin: string;
   profiles: ProfileView[];
   runningCount: number;
+};
+
+type AccountRow = {
+  email: string;
+  password: string;
+  recoveryEmail: string;
 };
 
 const board = document.querySelector("#board") as HTMLElement;
@@ -34,6 +48,8 @@ const detectedPath = document.querySelector("#detected-path") as HTMLElement;
 const toasts = document.querySelector("#toasts") as HTMLElement;
 const promptDialog = document.querySelector("#prompt-dialog") as HTMLDialogElement;
 const confirmDialog = document.querySelector("#confirm-dialog") as HTMLDialogElement;
+const accountDialog = document.querySelector("#account-dialog") as HTMLDialogElement;
+const autoLoginPill = document.querySelector("#autologin-pill") as HTMLElement;
 
 let snapshot: Snapshot | null = null;
 let busy = false;
@@ -86,9 +102,29 @@ function hostOf(url: string): string {
   }
 }
 
+function loginLed(p: ProfileView): { cls: string; text: string } {
+  if (p.loginStatus === "loggingIn") return { cls: "busy", text: "正在自动登录" };
+  if (p.loginStatus === "ok" && p.running) return { cls: "on", text: "已自动登录" };
+  if (p.loginStatus === "needsManual") return { cls: "warn", text: "需手动验证" };
+  if (p.loginStatus === "failed") return { cls: "bad", text: "自动登录失败" };
+  if (p.running) return { cls: "on", text: "运行中" };
+  return { cls: "", text: "未启动" };
+}
+
+function accountHint(p: ProfileView, globalAuto: boolean): string {
+  if (p.email) {
+    const bits = [p.email];
+    if (p.hasPassword && p.autoLogin && globalAuto) bits.push("打开将自动登录");
+    else if (p.hasPassword) bits.push("已保存密码");
+    else bits.push("未保存密码");
+    return bits.join(" · ");
+  }
+  return p.note || "点「账号」填写 Google 邮箱和密码，打开即可自动登录";
+}
+
 function render() {
   if (!snapshot) return;
-  const { chromeFound, detectedChromePath, chromePath, runningCount, profiles, startUrl } = snapshot;
+  const { chromeFound, detectedChromePath, chromePath, runningCount, profiles, startUrl, autoLogin } = snapshot;
 
   chromePill.textContent = chromeFound
     ? "Chrome 已就绪"
@@ -96,6 +132,8 @@ function render() {
   chromePill.className = `pill ${chromeFound ? "ok" : "bad"}`;
 
   runningPill.textContent = `${runningCount} 个窗口在跑`;
+  autoLoginPill.textContent = autoLogin ? "自动登录 开" : "自动登录 关";
+  autoLoginPill.className = `pill ${autoLogin ? "ok" : ""}`;
 
   if (!chromeFound) {
     chromeBanner.classList.remove("hidden");
@@ -110,6 +148,9 @@ function render() {
   (settingsForm.elements.namedItem("windowWidth") as HTMLInputElement).value = String(snapshot.windowWidth);
   (settingsForm.elements.namedItem("windowHeight") as HTMLInputElement).value = String(snapshot.windowHeight);
   (settingsForm.elements.namedItem("staggerMs") as HTMLInputElement).value = String(snapshot.staggerMs);
+  (settingsForm.elements.namedItem("autoLogin") as HTMLInputElement).checked = snapshot.autoLogin;
+  const chromeSigninEl = settingsForm.elements.namedItem("chromeSignin") as HTMLSelectElement;
+  chromeSigninEl.value = snapshot.chromeSignin === "continue" ? "continue" : "skip";
   detectedPath.textContent = detectedChromePath
     ? `自动检测到：${detectedChromePath}`
     : "未能自动检测，请手动填写 chrome.exe 路径";
@@ -119,7 +160,7 @@ function render() {
       <div class="empty">
         <div>
           <h2>还没有独立窗口</h2>
-          <p>每个窗口都会拉起一份隔离的 Chrome 配置，用来打开 ${hostOf(startUrl)} 并完成 Continue with Google。</p>
+          <p>每个窗口都会拉起一份隔离的 Chrome 配置。导入账号或填写密码后，打开窗口会自动登录 ${hostOf(startUrl)}。</p>
           <button class="btn primary" id="empty-new" type="button">创建第一个窗口</button>
         </div>
       </div>
@@ -131,6 +172,8 @@ function render() {
   board.innerHTML = profiles
     .map((p, i) => {
       const idx = String(i + 1).padStart(2, "0");
+      const led = loginLed(p);
+      const msg = p.loginMessage && p.loginStatus !== "ok" ? p.loginMessage : "";
       return `
         <article class="card" data-id="${p.id}">
           <div class="fake-chrome">
@@ -143,15 +186,17 @@ function render() {
               <span class="swatch" style="background:${p.color}"></span>
               <span>${escapeHtml(p.name)}</span>
             </div>
-            <p class="note">${escapeHtml(p.note || "备注可写这个窗口对应的 Google 账号")}</p>
+            <p class="note">${escapeHtml(accountHint(p, autoLogin))}</p>
+            ${msg ? `<p class="login-msg">${escapeHtml(msg)}</p>` : ""}
             <div class="meta">
-              <span class="led ${p.running ? "on" : ""}"><b></b>${p.running ? "运行中" : "未启动"}</span>
+              <span class="led ${led.cls}"><b></b>${led.text}</span>
               <span>${formatTime(p.lastLaunchedAt)}</span>
             </div>
           </div>
           <div class="card-actions">
             <button class="btn primary grow" data-act="launch" type="button">${p.running ? "再开一页" : "打开窗口"}</button>
             <button class="btn" data-act="stop" type="button" ${p.running ? "" : "disabled"}>关闭</button>
+            <button class="btn ghost" data-act="account" type="button">账号</button>
             <button class="btn ghost" data-act="rename" type="button">改名</button>
             <button class="btn ghost" data-act="note" type="button">备注</button>
             <button class="btn ghost" data-act="folder" type="button">目录</button>
@@ -200,47 +245,136 @@ function localPart(email: string): string {
   return at > 0 ? email.slice(0, at) : email;
 }
 
-async function importJsonFile(file: File) {
+function asAccount(email: string, password = "", recoveryEmail = ""): AccountRow | null {
+  const e = email.trim();
+  if (!e.includes("@")) return null;
+  return { email: e, password: password.trim(), recoveryEmail: recoveryEmail.trim() };
+}
+
+function parseJsonImport(text: string): AccountRow[] | null {
   let raw: unknown;
   try {
-    raw = JSON.parse(await file.text());
+    raw = JSON.parse(text);
   } catch {
-    toast("JSON 无法解析", true);
-    return;
+    return null;
   }
   const rows = Array.isArray(raw)
     ? raw
     : raw && typeof raw === "object" && Array.isArray((raw as { accounts?: unknown }).accounts)
       ? (raw as { accounts: unknown[] }).accounts
       : null;
-  if (!rows) {
-    toast("需要一个账号数组，例如 [{ email }]", true);
-    return;
-  }
-  const emails: string[] = [];
+  if (!rows) return null;
+
+  const accounts: AccountRow[] = [];
   for (const row of rows) {
-    if (typeof row === "string" && row.includes("@")) emails.push(row.trim());
-    else if (row && typeof row === "object") {
-      const email = String((row as { email?: string; name?: string }).email || (row as { name?: string }).name || "").trim();
-      if (email.includes("@")) emails.push(email);
+    if (typeof row === "string") {
+      const acc = asAccount(row);
+      if (acc) accounts.push(acc);
+    } else if (row && typeof row === "object") {
+      const rec = row as {
+        email?: string;
+        name?: string;
+        password?: string;
+        pass?: string;
+        recovery?: string;
+        recoveryEmail?: string;
+        backup?: string;
+      };
+      const acc = asAccount(
+        String(rec.email || rec.name || ""),
+        String(rec.password || rec.pass || ""),
+        String(rec.recoveryEmail || rec.recovery || rec.backup || "")
+      );
+      if (acc) accounts.push(acc);
     }
   }
-  const existing = new Set((snapshot?.profiles ?? []).map((p) => p.note.toLowerCase()));
-  const fresh = emails.filter((e) => !existing.has(e.toLowerCase()));
-  if (fresh.length === 0) {
+  return accounts;
+}
+
+function parseTxtImport(text: string): AccountRow[] {
+  const accounts: AccountRow[] = [];
+  for (const rawLine of text.split(/\r?\n/)) {
+    const line = rawLine.trim().replace(/^\uFEFF/, "");
+    if (!line) continue;
+    const parts = line.split("|").map((p) => p.trim());
+    const acc = asAccount(parts[0] ?? "", parts[1] ?? "", parts[2] ?? "");
+    if (acc) accounts.push(acc);
+  }
+  return accounts;
+}
+
+function dedupeAccounts(accounts: AccountRow[]): AccountRow[] {
+  const seen = new Set<string>();
+  const unique: AccountRow[] = [];
+  for (const acc of accounts) {
+    const key = acc.email.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    unique.push(acc);
+  }
+  return unique;
+}
+
+function profileKey(p: ProfileView): string {
+  return (p.email || p.note).trim().toLowerCase();
+}
+
+async function importAccountFile(file: File) {
+  const text = await file.text();
+  const isTxt = file.name.toLowerCase().endsWith(".txt") || file.type === "text/plain";
+  const accounts = dedupeAccounts(isTxt ? parseTxtImport(text) : parseJsonImport(text) ?? []);
+
+  if (accounts.length === 0) {
+    toast(isTxt ? "TXT 中没有识别到邮箱" : "需要一个账号数组，例如 [{ email, password }]", true);
+    return;
+  }
+
+  const existing = snapshot?.profiles ?? [];
+  const byEmail = new Map(existing.map((p) => [profileKey(p), p]));
+  const fresh: AccountRow[] = [];
+  const updates: { profile: ProfileView; acc: AccountRow }[] = [];
+  for (const acc of accounts) {
+    const hit = byEmail.get(acc.email.toLowerCase());
+    if (hit) updates.push({ profile: hit, acc });
+    else fresh.push(acc);
+  }
+
+  if (fresh.length === 0 && updates.every((u) => !u.acc.password)) {
     toast("这些邮箱都已经在窗口列表里了");
     return;
   }
+
   await withBusy(async () => {
     let next = snapshot;
-    for (const email of fresh) {
+    let created = 0;
+    let updated = 0;
+    for (const acc of fresh) {
       next = await api<Snapshot>("create_profile", {
-        name: localPart(email),
-        note: email,
+        name: localPart(acc.email),
+        note: acc.email,
+        email: acc.email,
+        password: acc.password || null,
+        recoveryEmail: acc.recoveryEmail || null,
+        autoLogin: true,
       });
+      created += 1;
+    }
+    for (const { profile, acc } of updates) {
+      if (!acc.password && !acc.recoveryEmail) continue;
+      next = await api<Snapshot>("update_profile", {
+        id: profile.id,
+        email: acc.email,
+        password: acc.password || null,
+        recoveryEmail: acc.recoveryEmail || null,
+        autoLogin: true,
+      });
+      updated += 1;
     }
     if (next) await apply(next);
-    toast(`已导入 ${fresh.length} 个窗口（只写入邮箱，不保存密码）`);
+    const bits = [];
+    if (created) bits.push(`新建 ${created} 个窗口`);
+    if (updated) bits.push(`更新 ${updated} 个账号`);
+    toast(bits.join("，") + "。打开窗口即可自动登录");
   });
 }
 
@@ -281,6 +415,45 @@ function ask(title: string, copy: string, initial: string): Promise<string | nul
   });
 }
 
+function askAccount(profile: ProfileView): Promise<{
+  email: string;
+  password: string;
+  recoveryEmail: string;
+  autoLogin: boolean;
+} | null> {
+  const emailEl = document.querySelector("#account-email") as HTMLInputElement;
+  const passwordEl = document.querySelector("#account-password") as HTMLInputElement;
+  const recoveryEl = document.querySelector("#account-recovery") as HTMLInputElement;
+  const autoEl = document.querySelector("#account-autologin") as HTMLInputElement;
+  emailEl.value = profile.email || profile.note || "";
+  passwordEl.value = "";
+  passwordEl.placeholder = profile.hasPassword ? "已保存，留空则不修改" : "Google 密码";
+  recoveryEl.value = profile.recoveryEmail || "";
+  autoEl.checked = profile.autoLogin;
+  accountDialog.showModal();
+  emailEl.focus();
+  return new Promise((resolve) => {
+    const cancel = document.querySelector("#account-cancel") as HTMLButtonElement;
+    const onClose = () => {
+      accountDialog.removeEventListener("close", onClose);
+      cancel.removeEventListener("click", onCancel);
+      if (accountDialog.returnValue !== "ok") {
+        resolve(null);
+        return;
+      }
+      resolve({
+        email: emailEl.value.trim(),
+        password: passwordEl.value,
+        recoveryEmail: recoveryEl.value.trim(),
+        autoLogin: autoEl.checked,
+      });
+    };
+    const onCancel = () => accountDialog.close("cancel");
+    cancel.addEventListener("click", onCancel);
+    accountDialog.addEventListener("close", onClose);
+  });
+}
+
 function confirmAction(title: string, copy: string): Promise<boolean> {
   const titleEl = document.querySelector("#confirm-title") as HTMLElement;
   const copyEl = document.querySelector("#confirm-copy") as HTMLElement;
@@ -316,7 +489,29 @@ async function handleCardAction(id: string, act: string | undefined) {
   if (!profile || !act) return;
 
   if (act === "launch") {
-    await withBusy(async () => apply(await api("launch_profile", { id })));
+    await withBusy(async () => {
+      await apply(await api("launch_profile", { id }));
+      const p = snapshot?.profiles.find((x) => x.id === id);
+      if (p?.loginStatus === "loggingIn") toast("已打开，正在自动登录 Google…");
+    });
+    return;
+  }
+  if (act === "account") {
+    const saved = await askAccount(profile);
+    if (!saved) return;
+    await withBusy(async () => {
+      await apply(
+        await api("update_profile", {
+          id,
+          email: saved.email,
+          password: saved.password || null,
+          recoveryEmail: saved.recoveryEmail,
+          autoLogin: saved.autoLogin,
+          note: profile.note || saved.email,
+        })
+      );
+      toast(saved.password ? "账号已保存，打开窗口将自动登录" : "账号已更新");
+    });
     return;
   }
   if (act === "stop") {
@@ -351,7 +546,7 @@ async function handleCardAction(id: string, act: string | undefined) {
     if (!ok) return;
     await withBusy(async () => {
       await apply(await api("reset_profile_session", { id }));
-      toast("已清除该窗口登录态");
+      toast("已清除该窗口登录态，下次打开会重新自动登录");
     });
     return;
   }
@@ -384,12 +579,13 @@ document.querySelector("#import-file")?.addEventListener("change", (ev) => {
   const file = input.files?.[0];
   input.value = "";
   if (!file) return;
-  void importJsonFile(file);
+  void importAccountFile(file);
 });
 document.querySelector("#btn-launch-all")?.addEventListener("click", () => {
   void withBusy(async () => {
     await apply(await api("launch_all"));
-    toast("已按间隔依次打开全部窗口");
+    const logging = snapshot?.profiles.some((p) => p.loginStatus === "loggingIn");
+    toast(logging ? "已并行打开全部窗口，正在同时自动登录" : "已并行打开全部窗口");
   });
 });
 document.querySelector("#btn-stop-all")?.addEventListener("click", () => {
@@ -400,6 +596,7 @@ document.querySelector("#btn-stop-all")?.addEventListener("click", () => {
 });
 document.querySelector("#btn-help")?.addEventListener("click", () => toggleDrawer("help-drawer"));
 document.querySelector("#btn-settings")?.addEventListener("click", () => toggleDrawer("settings-drawer"));
+autoLoginPill.addEventListener("click", () => toggleDrawer("settings-drawer", true));
 
 document.querySelectorAll("[data-close]").forEach((btn) => {
   btn.addEventListener("click", () => {
@@ -420,6 +617,8 @@ settingsForm.addEventListener("submit", (e) => {
           windowWidth: Number(data.get("windowWidth")),
           windowHeight: Number(data.get("windowHeight")),
           staggerMs: Number(data.get("staggerMs")),
+          autoLogin: data.get("autoLogin") === "on",
+          chromeSignin: String(data.get("chromeSignin") ?? "skip"),
         },
       })
     );

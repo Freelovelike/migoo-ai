@@ -1,7 +1,9 @@
 use std::fs;
+use std::io::{Read, Write};
+use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
@@ -262,6 +264,9 @@ pub fn launch(spec: LaunchSpec<'_>) -> Result<(), String> {
         "--hide-crash-restore-bubble".into(),
         "--disable-session-crashed-bubble".into(),
         "--disable-features=Translate,ChromeWhatsNew".into(),
+        "--disable-blink-features=AutomationControlled".into(),
+        "--remote-debugging-port=0".into(),
+        "--remote-allow-origins=*".into(),
         "--new-window".into(),
         window_size,
         window_position,
@@ -522,6 +527,74 @@ pub fn remove_dir_retry(path: &Path) -> Result<(), String> {
     ))
 }
 
+pub fn parse_devtools_active_port(text: &str) -> Option<(u16, String)> {
+    let mut lines = text.lines();
+    let port = lines.next()?.trim().parse::<u16>().ok()?;
+    let path = lines.next()?.trim();
+    if port == 0 {
+        return None;
+    }
+    let url = if path.starts_with("ws://") || path.starts_with("wss://") {
+        path.to_string()
+    } else if path.starts_with('/') {
+        format!("ws://127.0.0.1:{port}{path}")
+    } else {
+        return None;
+    };
+    Some((port, url))
+}
+
+fn debug_port_open(port: u16) -> bool {
+    TcpStream::connect_timeout(
+        &std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+        Duration::from_millis(250),
+    )
+    .is_ok()
+}
+
+fn http_json_version_ws(port: u16) -> Option<String> {
+    let mut stream = TcpStream::connect_timeout(
+        &std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+        Duration::from_millis(400),
+    )
+    .ok()?;
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(800)));
+    let req = format!(
+        "GET /json/version HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+    );
+    stream.write_all(req.as_bytes()).ok()?;
+    let mut buf = String::new();
+    stream.read_to_string(&mut buf).ok()?;
+    let body = buf.split("\r\n\r\n").nth(1)?;
+    let v: serde_json::Value = serde_json::from_str(body.trim()).ok()?;
+    v.get("webSocketDebuggerUrl")
+        .and_then(|x| x.as_str())
+        .map(|s| s.replace("0.0.0.0", "127.0.0.1"))
+}
+
+pub fn wait_for_devtools(dir: &Path, timeout: Duration) -> Result<(u16, String), String> {
+    let path = dir.join("DevToolsActivePort");
+    let start = Instant::now();
+    let mut last = "尚未生成 DevToolsActivePort".to_string();
+    while start.elapsed() < timeout {
+        if let Ok(text) = fs::read_to_string(&path) {
+            if let Some((port, url)) = parse_devtools_active_port(&text) {
+                if debug_port_open(port) {
+                    if let Some(http_url) = http_json_version_ws(port) {
+                        return Ok((port, http_url));
+                    }
+                    return Ok((port, url));
+                }
+                last = format!("调试端口 {port} 还没打开");
+            } else {
+                last = "DevToolsActivePort 格式无法识别".into();
+            }
+        }
+        std::thread::sleep(Duration::from_millis(160));
+    }
+    Err(format!("Chrome 调试端口未就绪：{last}"))
+}
+
 pub fn open_in_explorer(path: &Path) -> Result<(), String> {
     fs::create_dir_all(path).map_err(|e| e.to_string())?;
 
@@ -550,5 +623,18 @@ pub fn open_in_explorer(path: &Path) -> Result<(), String> {
             .spawn()
             .map(|_| ())
             .map_err(|e| format!("打开目录失败：{e}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_devtools_file() {
+        let text = "54421\n/devtools/browser/abc-def\n";
+        let (port, url) = parse_devtools_active_port(text).unwrap();
+        assert_eq!(port, 54421);
+        assert_eq!(url, "ws://127.0.0.1:54421/devtools/browser/abc-def");
     }
 }

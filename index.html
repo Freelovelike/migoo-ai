@@ -22,6 +22,7 @@
         <div class="status-cluster">
           <div class="pill" id="chrome-pill">检测 Chrome…</div>
           <div class="pill live" id="running-pill">0 个窗口在跑</div>
+          <div class="pill" id="autologin-pill">自动登录 开</div>
         </div>
       </header>
 
@@ -29,8 +30,8 @@
         <div class="toolbar-left">
           <button class="btn primary" id="btn-new" type="button">新建窗口</button>
           <button class="btn" id="btn-batch" type="button">批量新建</button>
-          <button class="btn" id="btn-import" type="button">导入 JSON</button>
-          <input id="import-file" type="file" accept="application/json,.json" hidden />
+          <button class="btn" id="btn-import" type="button">导入 JSON/TXT</button>
+          <input id="import-file" type="file" accept="application/json,text/plain,.json,.txt" hidden />
           <button class="btn" id="btn-launch-all" type="button">全部打开</button>
           <button class="btn danger-ghost" id="btn-stop-all" type="button">全部关闭</button>
         </div>
@@ -60,12 +61,16 @@
           Cookie、登录态、缓存互不影响。可以同时登不同的 Google 账号。
         </li>
         <li>
-          <strong>怎么登</strong>
-          点「打开窗口」→ 在 Chrome 里打开 migoo.ai → 点 Continue with Google → 按正常浏览器登录即可。
+          <strong>自动登录</strong>
+          导入带密码的 TXT/JSON，或点窗口上的「账号」填写 Google 邮箱和密码。打开窗口后会自动点 Continue with Google 并填入账号。密码用 Windows DPAPI 加密存在本机，不会显示在界面上。
+        </li>
+        <li>
+          <strong>手动登录仍然可以</strong>
+          没填密码时，打开窗口后在 Chrome 里按正常流程点 Continue with Google 即可。
         </li>
         <li>
           <strong>登录会保留</strong>
-          关掉窗口再打开，还在同一个配置里。只有「重置登录」或「删除」才会清掉。
+          关掉窗口再打开，还在同一个配置里。遇到验证码或两步验证时，请在 Chrome 里手动完成。只有「重置登录」或「删除」才会清掉 Cookie。
         </li>
       </ol>
     </aside>
@@ -76,6 +81,19 @@
         <button class="icon-btn" data-close="settings-drawer" type="button">关闭</button>
       </div>
       <form class="form" id="settings-form">
+        <label class="check">
+          <input name="autoLogin" type="checkbox" />
+          打开窗口时自动登录 Google
+        </label>
+        <p class="hint">需要窗口已填写邮箱和密码。导入 TXT（邮箱|密码|辅助邮箱）会自动带上。遇到验证码或两步验证时，请在 Chrome 里继续。</p>
+        <label>
+          「登录 Chrome？」弹窗
+          <select name="chromeSignin">
+            <option value="skip">不登录的情况下使用</option>
+            <option value="continue">以该 Google 账号继续</option>
+          </select>
+        </label>
+        <p class="hint">Google 网页登录完成后，Chrome 还会问要不要把浏览器也登录成这个账号。默认点「不登录的情况下使用」，migoo 网站登录不受影响。</p>
         <label>
           起始网址
           <input name="startUrl" type="url" required />
@@ -96,9 +114,10 @@
           </label>
         </div>
         <label>
-          全部打开的间隔（毫秒）
-          <input name="staggerMs" type="number" min="150" max="5000" />
+          全部打开的错开间隔（毫秒）
+          <input name="staggerMs" type="number" min="0" max="5000" />
         </label>
+        <p class="hint">窗口会同时启动；这项只是每个窗口错开一点点，避免一起抢。登录也是并行的。</p>
         <button class="btn primary" type="submit">保存设置</button>
       </form>
     </aside>
@@ -111,6 +130,33 @@
         <menu>
           <button value="cancel" type="button" class="btn" id="prompt-cancel">取消</button>
           <button value="ok" type="submit" class="btn primary" id="prompt-ok">确定</button>
+        </menu>
+      </form>
+    </dialog>
+
+    <dialog id="account-dialog">
+      <form method="dialog" id="account-form">
+        <h3>登录账号</h3>
+        <p class="dialog-copy">填写这个窗口的 Google 账号。打开窗口时会自动登录 migoo.ai。</p>
+        <label>
+          Google 邮箱
+          <input id="account-email" type="email" autocomplete="off" required />
+        </label>
+        <label>
+          密码
+          <input id="account-password" type="password" autocomplete="new-password" />
+        </label>
+        <label>
+          辅助邮箱（选填）
+          <input id="account-recovery" type="email" autocomplete="off" />
+        </label>
+        <label class="check">
+          <input id="account-autologin" type="checkbox" />
+          打开此窗口时自动登录
+        </label>
+        <menu>
+          <button value="cancel" type="button" class="btn" id="account-cancel">取消</button>
+          <button value="ok" type="submit" class="btn primary">保存</button>
         </menu>
       </form>
     </dialog>
