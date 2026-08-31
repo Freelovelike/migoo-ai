@@ -1,0 +1,131 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <link rel="stylesheet" href="/src/styles.css" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Migoo 多开</title>
+    <script type="module" src="/src/main.ts" defer></script>
+  </head>
+  <body>
+    <div class="app">
+      <header class="mast">
+        <div class="brand">
+          <div class="mark" aria-hidden="true">
+            <span></span><span></span><span></span>
+          </div>
+          <div>
+            <p class="kicker">MIGOO.AI · REAL CHROME</p>
+            <h1>多开控制台</h1>
+          </div>
+        </div>
+        <div class="status-cluster">
+          <div class="pill" id="chrome-pill">检测 Chrome…</div>
+          <div class="pill live" id="running-pill">0 个窗口在跑</div>
+        </div>
+      </header>
+
+      <section class="toolbar">
+        <div class="toolbar-left">
+          <button class="btn primary" id="btn-new" type="button">新建窗口</button>
+          <button class="btn" id="btn-batch" type="button">批量新建</button>
+          <button class="btn" id="btn-import" type="button">导入 JSON</button>
+          <input id="import-file" type="file" accept="application/json,.json" hidden />
+          <button class="btn" id="btn-launch-all" type="button">全部打开</button>
+          <button class="btn danger-ghost" id="btn-stop-all" type="button">全部关闭</button>
+        </div>
+        <div class="toolbar-right">
+          <button class="btn ghost" id="btn-help" type="button">谷歌登录说明</button>
+          <button class="btn ghost" id="btn-settings" type="button">设置</button>
+        </div>
+      </section>
+
+      <p class="chrome-banner hidden" id="chrome-banner"></p>
+
+      <main class="board" id="board"></main>
+    </div>
+
+    <aside class="drawer hidden" id="help-drawer" aria-label="谷歌登录说明">
+      <div class="drawer-head">
+        <h2>为什么能登 Google</h2>
+        <button class="icon-btn" data-close="help-drawer" type="button">关闭</button>
+      </div>
+      <ol class="steps">
+        <li>
+          <strong>每个窗口是一台独立的真 Chrome</strong>
+          不是 Tauri 内置网页。Google 会拦截 WebView 登录（disallowed_useragent），所以这里直接拉起本机 Chrome。
+        </li>
+        <li>
+          <strong>配置目录完全隔离</strong>
+          Cookie、登录态、缓存互不影响。可以同时登不同的 Google 账号。
+        </li>
+        <li>
+          <strong>怎么登</strong>
+          点「打开窗口」→ 在 Chrome 里打开 migoo.ai → 点 Continue with Google → 按正常浏览器登录即可。
+        </li>
+        <li>
+          <strong>登录会保留</strong>
+          关掉窗口再打开，还在同一个配置里。只有「重置登录」或「删除」才会清掉。
+        </li>
+      </ol>
+    </aside>
+
+    <aside class="drawer hidden" id="settings-drawer" aria-label="设置">
+      <div class="drawer-head">
+        <h2>设置</h2>
+        <button class="icon-btn" data-close="settings-drawer" type="button">关闭</button>
+      </div>
+      <form class="form" id="settings-form">
+        <label>
+          起始网址
+          <input name="startUrl" type="url" required />
+        </label>
+        <label>
+          Chrome 路径（留空则自动检测）
+          <input name="chromePath" type="text" placeholder="C:\Program Files\Google\Chrome\Application\chrome.exe" />
+        </label>
+        <p class="hint" id="detected-path"></p>
+        <div class="form-row">
+          <label>
+            窗口宽
+            <input name="windowWidth" type="number" min="800" max="3840" />
+          </label>
+          <label>
+            窗口高
+            <input name="windowHeight" type="number" min="600" max="2160" />
+          </label>
+        </div>
+        <label>
+          全部打开的间隔（毫秒）
+          <input name="staggerMs" type="number" min="150" max="5000" />
+        </label>
+        <button class="btn primary" type="submit">保存设置</button>
+      </form>
+    </aside>
+
+    <dialog id="prompt-dialog">
+      <form method="dialog" id="prompt-form">
+        <h3 id="prompt-title">新建窗口</h3>
+        <p class="dialog-copy" id="prompt-copy"></p>
+        <input id="prompt-input" type="text" />
+        <menu>
+          <button value="cancel" type="button" class="btn" id="prompt-cancel">取消</button>
+          <button value="ok" type="submit" class="btn primary" id="prompt-ok">确定</button>
+        </menu>
+      </form>
+    </dialog>
+
+    <dialog id="confirm-dialog">
+      <form method="dialog" id="confirm-form">
+        <h3 id="confirm-title">确认</h3>
+        <p class="dialog-copy" id="confirm-copy"></p>
+        <menu>
+          <button value="cancel" type="button" class="btn" id="confirm-cancel">取消</button>
+          <button value="ok" type="submit" class="btn danger" id="confirm-ok">确定</button>
+        </menu>
+      </form>
+    </dialog>
+
+    <div class="toasts" id="toasts"></div>
+  </body>
+</html>
